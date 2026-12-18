@@ -10,6 +10,7 @@
 //!   sy-server revoke --dir DIR <username> <device_id_prefix>
 //!   sy-server del-user --dir DIR <username>
 
+mod lifecycle;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use log::{info, warn};
@@ -48,6 +49,12 @@ struct CircleStore {
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Circle {
+    #[serde(default)]
+    delete_at: Option<u64>,
+    #[serde(default)]
+    last_schedule_step: Option<u64>,
+    #[serde(skip)]
+    attempts: (u64, u8),
     enc_key: String,
     totp_secret: String,
     #[serde(default)]
@@ -233,6 +240,7 @@ fn delete_user(dir: &Path, username: &str) -> Result<()> {
 }
 
 struct Peer {
+    _disconnect: tokio::sync::oneshot::Sender<()>,
     username: String,
     tx: mpsc::Sender<Message>,
     decisions: mpsc::Sender<([u8; 16], bool)>,
@@ -247,9 +255,13 @@ struct ServerState {
 impl ServerState {
     async fn broadcast(&self, from_conn: u64, username: &str, msg: Message) {
         // Allow the receiver to hash its local copy without overflowing its queue.
-        let targets: Vec<_> = self.peers.lock().unwrap().iter()
-            .filter(|(id, p)| **id != from_conn && p.username == username)
-            .map(|(id, p)| (*id, p.tx.clone())).collect();
+        let targets: Vec<_> = {
+            let peers = self.peers.lock().unwrap();
+            if !peers.contains_key(&from_conn) { return; }
+            peers.iter()
+                .filter(|(id, p)| **id != from_conn && p.username == username)
+                .map(|(id, p)| (*id, p.tx.clone())).collect()
+        };
         for (id, tx) in targets {
             if !matches!(timeout(IDLE_TIMEOUT, tx.send(msg.clone())).await, Ok(Ok(()))) {
                 self.peers.lock().unwrap().remove(&id);
@@ -288,6 +300,14 @@ async fn run(dir: &Path) -> Result<()> {
         store: Mutex::new(store),
         peers: Mutex::new(HashMap::new()),
     });
+    state.expire(now_unix_secs())?;
+    let timer = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Err(e) = timer.expire(now_unix_secs()) { warn!("circle expiry: {e}"); }
+        }
+    });
     let next_id = AtomicU64::new(1);
     loop {
         let (tcp, addr) = listener.accept().await?;
@@ -308,7 +328,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
     let ws_cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX_MSG))
         .max_frame_size(Some(MAX_MSG));
-    let (ws, username, device) = timeout(HANDSHAKE_TIMEOUT, async {
+    let (ws, username, device, session_token) = timeout(HANDSHAKE_TIMEOUT, async {
         let tls = acceptor.accept(tcp).await?;
         let mut ws = tokio_tungstenite::accept_async_with_config(tls, Some(ws_cfg)).await?;
         let device = match next_frame(&mut ws).await? {
@@ -328,6 +348,12 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
         let dev_hex = hex::encode(device);
 
         match next_frame(&mut ws).await? {
+            Frame::CircleControl { username, action, proof, confirmation } => {
+                let reply = state.control(&username, action, &proof, &confirmation, &device, &nonce, now_unix_secs())
+                    .unwrap_or_else(|e| Frame::AuthFail {reason: e.to_string()});
+                ws.send(Message::binary(reply.encode()?)).await?;
+                bail!("circle management completed");
+            }
             Frame::Register { username: raw_user, device_name } => {
                 let username = match validate_username(&raw_user) {
                     Ok(u) => u,
@@ -358,6 +384,9 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     store.circles.insert(
                         username.clone(),
                         Circle {
+                            delete_at: None,
+                            last_schedule_step: None,
+                            attempts: (0, 0),
                             enc_key: hex::encode(enc_key),
                             totp_secret: totp_b32.clone(),
                             devices,
@@ -384,7 +413,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     .encode()?,
                 ))
                 .await?;
-                Ok((ws, username, device))
+                Ok((ws, username, device, device_token))
             }
             Frame::Join { username: raw_user, totp_code, device_name } => {
                 let username = match validate_username(&raw_user) {
@@ -399,11 +428,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     let Some(circle) = store.circles.get_mut(&username) else {
                         return Err(format!("用户名 '{username}' 不存在"));
                     };
-                    let secret_bytes = totp::base32_decode(&circle.totp_secret)
-                        .ok_or_else(|| "corrupt totp secret".to_string())?;
-                    if totp::verify_totp(&secret_bytes, &totp_code, now_unix_secs()).is_none() {
-                        return Err("Aegis 验证码错误或已过期".into());
-                    }
+                    circle.check_code(&totp_code, now_unix_secs()).map_err(|e| e.to_string())?;
                     let enc_key: [u8; 32] = hex::decode(&circle.enc_key)
                         .map_err(|e| e.to_string())?
                         .try_into()
@@ -429,7 +454,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                 };
                 info!("conn {conn_id} joined circle '{username}' via TOTP, device {}", &dev_hex[..8]);
                 ws.send(Message::binary(Frame::JoinOk { device_token, enc_key }.encode()?)).await?;
-                Ok((ws, username, device))
+                Ok((ws, username, device, device_token))
             }
             Frame::Auth { username: raw_user, mac } => {
                 let username = match validate_username(&raw_user) {
@@ -439,27 +464,27 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                         bail!("invalid username: {msg}");
                     }
                 };
-                let ok = {
+                let authenticated = {
                     let store = state.store.lock().unwrap();
                     store
                         .circles
                         .get(&username)
+                        .filter(|c| c.active(now_unix_secs()))
                         .and_then(|c| c.devices.get(&dev_hex))
                         .and_then(|d| hex::decode(&d.token).ok())
                         .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                        .map(|tok| crypto::auth_verify_v2(&tok, &nonce, &device, &username, &mac))
-                        .unwrap_or(false)
+                        .filter(|tok| crypto::auth_verify_v2(tok, &nonce, &device, &username, &mac))
                 };
-                if !ok {
+                let Some(device_token) = authenticated else {
                     let _ = ws
                         .send(Message::binary(
                             Frame::AuthFail { reason: "设备令牌无效或已被吊销，请重新加入圈子".into() }.encode()?,
                         ))
                         .await;
                     bail!("auth failed for {username}/{}", &dev_hex[..8]);
-                }
+                };
                 ws.send(Message::binary(Frame::AuthOk.encode()?)).await?;
-                Ok((ws, username, device))
+                Ok((ws, username, device, device_token))
             }
             _ => bail!("expected Register, Join, or Auth"),
         }
@@ -470,14 +495,25 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
     info!("conn {conn_id} online in circle '{username}' device {}", &hex::encode(device)[..8]);
     let (tx, rx) = mpsc::channel::<Message>(PEER_QUEUE);
     let (decisions, answers) = mpsc::channel(16);
-    state.peers.lock().unwrap().insert(
-        conn_id,
-        Peer {
-            username: username.clone(),
-            tx: tx.clone(),
-            decisions,
-        },
-    );
+    let (disconnect, closed) = tokio::sync::oneshot::channel();
+    {
+        // Expiry and admission take the same locks in the same order.
+        let store = state.store.lock().unwrap();
+        let authorized = store.circles.get(&username)
+            .filter(|c| c.active(now_unix_secs()))
+            .and_then(|c| c.devices.get(&hex::encode(device)))
+            .is_some_and(|d| d.token == hex::encode(session_token));
+        if !authorized { bail!("stale session"); }
+        state.peers.lock().unwrap().insert(
+            conn_id,
+            Peer {
+                _disconnect: disconnect,
+                username: username.clone(),
+                tx: tx.clone(),
+                decisions,
+            },
+        );
+    }
     drop(tx);
     let (sink, mut stream) = ws.split();
 
@@ -524,6 +560,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
         }
     };
     tokio::select! {
+        _ = closed => Ok(()),
         r = writer => r,
         r = reader => r,
     }
