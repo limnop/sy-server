@@ -20,3 +20,9 @@ tokio = { version = "1.54.2", features = ["rt", "net", "time", "macros", "sync"]
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 toml = "1.2.3"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
