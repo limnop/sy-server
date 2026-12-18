@@ -1,0 +1,22 @@
+[package]
+name = "sy-server"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+env_logger = { version = "0.11.13", default-features = false }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+hex = "0.4.3"
+log = "0.4.35"
+rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring", "crypto"] }
+rpassword = "7.5.5"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.16.0"
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
+sy-proto = { version = "0.1.0", path = "../sy-proto" }
+tokio = { version = "1.54.2", features = ["rt", "net", "time", "macros", "sync"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+toml = "1.2.3"
