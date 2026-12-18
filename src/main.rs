@@ -1,9 +1,14 @@
-//! sy-server: authenticated ciphertext relay. Stores nothing, forwards to
-//! currently-online peers only ("丢弃不补").
+//! sy-server: multi-circle authenticated ciphertext relay (Protocol v3).
+//!
+//! Each `username` defines an isolated sync circle with its own `enc_key` and
+//! RFC 6238 TOTP secret (compatible with Aegis). Usernames are globally unique.
 //!
 //!   sy-server init --dir DIR [--listen 0.0.0.0:7788] [--force]
 //!   sy-server run  --dir DIR
 //!   sy-server fingerprint --dir DIR
+//!   sy-server users --dir DIR
+//!   sy-server revoke --dir DIR <username> <device_id_prefix>
+//!   sy-server del-user --dir DIR <username>
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
@@ -14,9 +19,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use sy_proto::crypto::{self, SALT_SIZE};
-use sy_proto::{Frame, PROTOCOL_VERSION};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use sy_proto::crypto;
+use sy_proto::totp;
+use sy_proto::{Frame, PROTOCOL_VERSION, validate_username};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -24,22 +30,46 @@ use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-/// Max wire message: one encrypted 64 KiB chunk + framing overhead.
 const MAX_MSG: usize = sy_proto::CHUNK_SIZE + 1024;
-/// Per-peer outbound queue (messages). Slow peers exceeding it are dropped.
 const PEER_QUEUE: usize = 128;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(120);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Serialize, Deserialize)]
-struct Config {
+struct ServerConfig {
     listen: String,
-    salt: String,
-    auth_key: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct CircleStore {
+    #[serde(default)]
+    circles: HashMap<String, Circle>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Circle {
+    enc_key: String,
+    totp_secret: String,
+    #[serde(default)]
+    devices: HashMap<String, DeviceRecord>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct DeviceRecord {
+    name: String,
+    token: String,
+    created_unix: u64,
 }
 
 fn opt(args: &[String], name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn main() -> Result<()> {
@@ -47,102 +77,197 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(opt(&args, "--dir").unwrap_or_else(|| "/var/lib/sy-server".into()));
     match args.get(1).map(String::as_str) {
-        Some("init") => init(&dir, opt(&args, "--listen").unwrap_or_else(|| "0.0.0.0:7788".into()), args.iter().any(|a| a == "--force")),
+        Some("init") => init(
+            &dir,
+            opt(&args, "--listen").unwrap_or_else(|| "0.0.0.0:7788".into()),
+            args.iter().any(|a| a == "--force"),
+        ),
         Some("run") => tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(run(&dir)),
         Some("fingerprint") => {
             println!("{}", fingerprint_of_file(&dir.join("cert.der"))?);
             Ok(())
         }
+        Some("users") => list_users(&dir),
+        Some("revoke") => {
+            let positional: Vec<&str> = positional_args(&args[2..]);
+            if positional.len() < 2 {
+                bail!("usage: sy-server revoke --dir DIR <username> <device_id_prefix>");
+            }
+            revoke_device(&dir, positional[0], positional[1])
+        }
+        Some("del-user") => {
+            let positional: Vec<&str> = positional_args(&args[2..]);
+            if positional.is_empty() {
+                bail!("usage: sy-server del-user --dir DIR <username>");
+            }
+            delete_user(&dir, positional[0])
+        }
         _ => {
-            eprintln!("usage: sy-server init|run|fingerprint --dir DIR [--listen ADDR] [--force]");
+            eprintln!(
+                "usage:\n  sy-server init --dir DIR [--listen ADDR] [--force]\n  sy-server run --dir DIR\n  sy-server fingerprint --dir DIR\n  sy-server users --dir DIR\n  sy-server revoke --dir DIR <username> <device_id_prefix>\n  sy-server del-user --dir DIR <username>"
+            );
             std::process::exit(2)
         }
     }
 }
 
+fn positional_args(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    for a in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--dir" || a == "--listen" {
+            skip_next = true;
+            continue;
+        }
+        if a.starts_with("--") {
+            continue;
+        }
+        out.push(a.as_str());
+    }
+    out
+}
+
 fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    let tmp = path.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
     f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
+fn load_store(dir: &Path) -> Result<CircleStore> {
+    let p = dir.join("circles.toml");
+    if !p.exists() {
+        return Ok(CircleStore::default());
+    }
+    Ok(toml::from_str(&std::fs::read_to_string(&p)?)?)
+}
+
+fn save_store(dir: &Path, store: &CircleStore) -> Result<()> {
+    write_private(&dir.join("circles.toml"), toml::to_string_pretty(store)?.as_bytes())
+}
+
 fn fingerprint_of_file(p: &Path) -> Result<String> {
-    Ok(hex::encode(Sha256::digest(std::fs::read(p).with_context(|| format!("read {}", p.display()))?)))
+    Ok(hex::encode(Sha256::digest(
+        std::fs::read(p).with_context(|| format!("read {}", p.display()))?,
+    )))
 }
 
 fn init(dir: &Path, listen: String, force: bool) -> Result<()> {
-    if dir.join("config.toml").exists() && !force {
-        bail!("{} already initialized (use --force to overwrite; all devices must re-join)", dir.display());
+    if dir.join("cert.der").exists() && !force {
+        bail!("{} already initialized (use --force to regenerate TLS cert)", dir.display());
     }
     std::fs::create_dir_all(dir)?;
-    let pw = match std::env::var("SY_PASSWORD") {
-        Ok(p) => p,
-        Err(_) => {
-            let p = rpassword::prompt_password("Sync password: ")?;
-            if rpassword::prompt_password("Repeat: ")? != p {
-                bail!("passwords do not match");
-            }
-            p
-        }
-    };
-    if pw.len() < 8 {
-        bail!("password must be at least 8 characters");
-    }
-    let salt: [u8; SALT_SIZE] = sy_proto::random_bytes()?;
-    eprintln!("Deriving keys (Argon2id)...");
-    let keys = sy_proto::Keys::derive(pw.as_bytes(), &salt)?;
-    // Only auth_key is kept on the server; enc_key is discarded with `keys`.
-    let cfg = Config { listen, salt: hex::encode(salt), auth_key: hex::encode(keys.auth_key) };
+    let cfg = ServerConfig { listen };
     write_private(&dir.join("config.toml"), toml::to_string(&cfg)?.as_bytes())?;
 
     let ck = rcgen::generate_simple_self_signed(vec!["sy-server".to_string()])?;
     write_private(&dir.join("cert.der"), ck.cert.der())?;
     write_private(&dir.join("key.der"), &ck.signing_key.serialize_der())?;
+    if !dir.join("circles.toml").exists() {
+        save_store(dir, &CircleStore::default())?;
+    }
     println!("Initialized {}", dir.display());
     println!("Listen:      {}", cfg.listen);
     println!("Fingerprint: {}", fingerprint_of_file(&dir.join("cert.der"))?);
     Ok(())
 }
 
-struct Peer {
-    device: [u8; 16],
-    tx: mpsc::Sender<Message>,
+fn list_users(dir: &Path) -> Result<()> {
+    let store = load_store(dir)?;
+    if store.circles.is_empty() {
+        println!("(no sync circles yet)");
+        return Ok(());
+    }
+    let mut names: Vec<&String> = store.circles.keys().collect();
+    names.sort();
+    for u in names {
+        let c = &store.circles[u];
+        println!("circle: {} ({} device(s))", u, c.devices.len());
+        for (dev_id, rec) in &c.devices {
+            println!("  - {}  name={}  created={}", &dev_id[..dev_id.len().min(12)], rec.name, rec.created_unix);
+        }
+    }
+    Ok(())
 }
 
-#[derive(Default)]
-struct Hub {
+fn revoke_device(dir: &Path, username: &str, prefix: &str) -> Result<()> {
+    let user = validate_username(username).map_err(|e| anyhow!(e))?;
+    let mut store = load_store(dir)?;
+    let circle = store.circles.get_mut(&user).ok_or_else(|| anyhow!("circle '{}' not found", user))?;
+    let matches: Vec<String> = circle.devices.keys().filter(|k| k.starts_with(prefix)).cloned().collect();
+    if matches.is_empty() {
+        bail!("no device matching prefix '{}' in circle '{}'", prefix, user);
+    }
+    if matches.len() > 1 {
+        bail!("ambiguous prefix '{}' matches {} devices", prefix, matches.len());
+    }
+    circle.devices.remove(&matches[0]);
+    save_store(dir, &store)?;
+    println!("Revoked device {} from circle {}", matches[0], user);
+    Ok(())
+}
+
+fn delete_user(dir: &Path, username: &str) -> Result<()> {
+    let user = validate_username(username).map_err(|e| anyhow!(e))?;
+    let mut store = load_store(dir)?;
+    if store.circles.remove(&user).is_none() {
+        bail!("circle '{}' not found", user);
+    }
+    save_store(dir, &store)?;
+    println!("Deleted circle {}", user);
+    Ok(())
+}
+
+struct Peer {
+    username: String,
+    tx: mpsc::Sender<Message>,
+    decisions: mpsc::Sender<([u8; 16], bool)>,
+}
+
+struct ServerState {
+    dir: PathBuf,
+    store: Mutex<CircleStore>,
     peers: Mutex<HashMap<u64, Peer>>,
 }
 
-impl Hub {
-    fn broadcast(&self, from_conn: u64, msg: Message) {
-        let mut peers = self.peers.lock().unwrap();
-        let mut slow = Vec::new();
-        for (id, p) in peers.iter() {
-            if *id == from_conn {
-                continue;
-            }
-            if p.tx.try_send(msg.clone()).is_err() {
-                slow.push(*id);
-            }
-        }
-        for id in slow {
-            if let Some(p) = peers.remove(&id) {
-                warn!("dropping slow/closed peer {} ({})", id, hex::encode(&p.device[..4]));
+impl ServerState {
+    async fn broadcast(&self, from_conn: u64, username: &str, msg: Message) {
+        // Allow the receiver to hash its local copy without overflowing its queue.
+        let targets: Vec<_> = self.peers.lock().unwrap().iter()
+            .filter(|(id, p)| **id != from_conn && p.username == username)
+            .map(|(id, p)| (*id, p.tx.clone())).collect();
+        for (id, tx) in targets {
+            if !matches!(timeout(IDLE_TIMEOUT, tx.send(msg.clone())).await, Ok(Ok(()))) {
+                self.peers.lock().unwrap().remove(&id);
+                warn!("dropping slow/closed peer {id}");
             }
         }
     }
 }
 
 async fn run(dir: &Path) -> Result<()> {
-    let cfg: Config = toml::from_str(&std::fs::read_to_string(dir.join("config.toml")).context("config.toml (run init first)")?)?;
-    let salt: [u8; SALT_SIZE] = hex::decode(&cfg.salt)?.try_into().map_err(|_| anyhow!("bad salt"))?;
-    let auth_key: [u8; 32] = hex::decode(&cfg.auth_key)?.try_into().map_err(|_| anyhow!("bad auth_key"))?;
+    let cfg: ServerConfig = toml::from_str(
+        &std::fs::read_to_string(dir.join("config.toml")).context("config.toml (run init first)")?,
+    )?;
+    let store = load_store(dir)?;
 
     let cert = rustls_pki_types::CertificateDer::from(std::fs::read(dir.join("cert.der"))?);
-    let key = rustls_pki_types::PrivateKeyDer::try_from(std::fs::read(dir.join("key.der"))?).map_err(|e| anyhow!("key: {e}"))?;
+    let key = rustls_pki_types::PrivateKeyDer::try_from(std::fs::read(dir.join("key.der"))?)
+        .map_err(|e| anyhow!("key: {e}"))?;
     #[allow(deprecated)]
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()?
@@ -151,68 +276,219 @@ async fn run(dir: &Path) -> Result<()> {
     let acceptor = TlsAcceptor::from(Arc::new(tls));
 
     let listener = TcpListener::bind(&cfg.listen).await?;
-    info!("listening on {} fingerprint {}", cfg.listen, fingerprint_of_file(&dir.join("cert.der"))?);
-    let hub = Arc::new(Hub::default());
+    info!(
+        "listening on {} (v{}) fingerprint {} ({} circle(s))",
+        cfg.listen,
+        PROTOCOL_VERSION,
+        fingerprint_of_file(&dir.join("cert.der"))?,
+        store.circles.len()
+    );
+    let state = Arc::new(ServerState {
+        dir: dir.to_path_buf(),
+        store: Mutex::new(store),
+        peers: Mutex::new(HashMap::new()),
+    });
     let next_id = AtomicU64::new(1);
     loop {
         let (tcp, addr) = listener.accept().await?;
         let _ = tcp.set_nodelay(true);
         let conn_id = next_id.fetch_add(1, Ordering::Relaxed);
-        let (acceptor, hub) = (acceptor.clone(), hub.clone());
+        let (acceptor, state) = (acceptor.clone(), state.clone());
         tokio::spawn(async move {
-            match handle(conn_id, tcp, acceptor, hub.clone(), salt, auth_key).await {
+            match handle(conn_id, tcp, acceptor, state.clone()).await {
                 Ok(()) => info!("conn {conn_id} {addr} closed"),
                 Err(e) => info!("conn {conn_id} {addr} ended: {e:#}"),
             }
-            hub.peers.lock().unwrap().remove(&conn_id);
+            state.peers.lock().unwrap().remove(&conn_id);
         });
     }
 }
 
-async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, hub: Arc<Hub>, salt: [u8; SALT_SIZE], auth_key: [u8; 32]) -> Result<()> {
-    let ws_cfg = WebSocketConfig::default().max_message_size(Some(MAX_MSG)).max_frame_size(Some(MAX_MSG));
-    let (ws, device) = timeout(HANDSHAKE_TIMEOUT, async {
+async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<ServerState>) -> Result<()> {
+    let ws_cfg = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MSG))
+        .max_frame_size(Some(MAX_MSG));
+    let (ws, username, device) = timeout(HANDSHAKE_TIMEOUT, async {
         let tls = acceptor.accept(tcp).await?;
         let mut ws = tokio_tungstenite::accept_async_with_config(tls, Some(ws_cfg)).await?;
         let device = match next_frame(&mut ws).await? {
             Frame::Hello { version, device_id } if version == PROTOCOL_VERSION => device_id,
-            Frame::Hello { version, .. } => bail!("unsupported protocol version {version}"),
+            Frame::Hello { version, .. } => {
+                let _ = ws
+                    .send(Message::binary(
+                        Frame::AuthFail { reason: format!("协议版本不匹配 (server=v{PROTOCOL_VERSION}, client=v{version})") }.encode()?,
+                    ))
+                    .await;
+                bail!("unsupported protocol version {version}");
+            }
             _ => bail!("expected Hello"),
         };
         let nonce: [u8; 32] = sy_proto::random_bytes()?;
-        ws.send(Message::binary(Frame::Challenge { salt, nonce }.encode()?)).await?;
-        let mac = match next_frame(&mut ws).await? {
-            Frame::Auth { mac } => mac,
-            _ => bail!("expected Auth"),
-        };
-        if !crypto::auth_verify(&auth_key, &nonce, &device, &mac) {
-            let _ = ws.send(Message::binary(Frame::AuthFail.encode()?)).await;
-            bail!("auth failed for device {}", hex::encode(device));
+        ws.send(Message::binary(Frame::Challenge { nonce }.encode()?)).await?;
+        let dev_hex = hex::encode(device);
+
+        match next_frame(&mut ws).await? {
+            Frame::Register { username: raw_user, device_name } => {
+                let username = match validate_username(&raw_user) {
+                    Ok(u) => u,
+                    Err(msg) => {
+                        let _ = ws.send(Message::binary(Frame::AuthFail { reason: msg.into() }.encode()?)).await;
+                        bail!("invalid username: {msg}");
+                    }
+                };
+                let reg_res: std::result::Result<([u8; 32], [u8; 32], String, String), String> = (|| {
+                    let mut store = state.store.lock().unwrap();
+                    if store.circles.contains_key(&username) {
+                        return Err(format!("用户名 '{username}' 已存在，不允许重复"));
+                    }
+                    let enc_key: [u8; 32] = sy_proto::random_bytes().map_err(|e| e.to_string())?;
+                    let device_token: [u8; 32] = sy_proto::random_bytes().map_err(|e| e.to_string())?;
+                    let totp_raw = totp::generate_secret().map_err(|e| e.to_string())?;
+                    let totp_b32 = totp::base32_encode(&totp_raw);
+                    let otpauth = totp::otpauth_uri(&username, &totp_b32);
+                    let mut devices = HashMap::new();
+                    devices.insert(
+                        dev_hex.clone(),
+                        DeviceRecord {
+                            name: device_name.trim().chars().take(48).collect(),
+                            token: hex::encode(device_token),
+                            created_unix: now_unix_secs(),
+                        },
+                    );
+                    store.circles.insert(
+                        username.clone(),
+                        Circle {
+                            enc_key: hex::encode(enc_key),
+                            totp_secret: totp_b32.clone(),
+                            devices,
+                        },
+                    );
+                    save_store(&state.dir, &store).map_err(|e| e.to_string())?;
+                    Ok((device_token, enc_key, totp_b32, otpauth))
+                })();
+                let (device_token, enc_key, totp_secret_b32, otpauth_uri) = match reg_res {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        let _ = ws.send(Message::binary(Frame::AuthFail { reason: reason.clone() }.encode()?)).await;
+                        bail!("{reason}");
+                    }
+                };
+                info!("conn {conn_id} registered new circle '{username}' by device {}", &dev_hex[..8]);
+                ws.send(Message::binary(
+                    Frame::RegisterOk {
+                        device_token,
+                        enc_key,
+                        totp_secret: totp_secret_b32,
+                        otpauth_uri,
+                    }
+                    .encode()?,
+                ))
+                .await?;
+                Ok((ws, username, device))
+            }
+            Frame::Join { username: raw_user, totp_code, device_name } => {
+                let username = match validate_username(&raw_user) {
+                    Ok(u) => u,
+                    Err(msg) => {
+                        let _ = ws.send(Message::binary(Frame::AuthFail { reason: msg.into() }.encode()?)).await;
+                        bail!("invalid username: {msg}");
+                    }
+                };
+                let join_res: std::result::Result<([u8; 32], [u8; 32]), String> = (|| {
+                    let mut store = state.store.lock().unwrap();
+                    let Some(circle) = store.circles.get_mut(&username) else {
+                        return Err(format!("用户名 '{username}' 不存在"));
+                    };
+                    let secret_bytes = totp::base32_decode(&circle.totp_secret)
+                        .ok_or_else(|| "corrupt totp secret".to_string())?;
+                    if totp::verify_totp(&secret_bytes, &totp_code, now_unix_secs()).is_none() {
+                        return Err("Aegis 验证码错误或已过期".into());
+                    }
+                    let enc_key: [u8; 32] = hex::decode(&circle.enc_key)
+                        .map_err(|e| e.to_string())?
+                        .try_into()
+                        .map_err(|_| "bad enc_key".to_string())?;
+                    let device_token: [u8; 32] = sy_proto::random_bytes().map_err(|e| e.to_string())?;
+                    circle.devices.insert(
+                        dev_hex.clone(),
+                        DeviceRecord {
+                            name: device_name.trim().chars().take(48).collect(),
+                            token: hex::encode(device_token),
+                            created_unix: now_unix_secs(),
+                        },
+                    );
+                    save_store(&state.dir, &store).map_err(|e| e.to_string())?;
+                    Ok((device_token, enc_key))
+                })();
+                let (device_token, enc_key) = match join_res {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        let _ = ws.send(Message::binary(Frame::AuthFail { reason: reason.clone() }.encode()?)).await;
+                        bail!("{reason}");
+                    }
+                };
+                info!("conn {conn_id} joined circle '{username}' via TOTP, device {}", &dev_hex[..8]);
+                ws.send(Message::binary(Frame::JoinOk { device_token, enc_key }.encode()?)).await?;
+                Ok((ws, username, device))
+            }
+            Frame::Auth { username: raw_user, mac } => {
+                let username = match validate_username(&raw_user) {
+                    Ok(u) => u,
+                    Err(msg) => {
+                        let _ = ws.send(Message::binary(Frame::AuthFail { reason: msg.into() }.encode()?)).await;
+                        bail!("invalid username: {msg}");
+                    }
+                };
+                let ok = {
+                    let store = state.store.lock().unwrap();
+                    store
+                        .circles
+                        .get(&username)
+                        .and_then(|c| c.devices.get(&dev_hex))
+                        .and_then(|d| hex::decode(&d.token).ok())
+                        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                        .map(|tok| crypto::auth_verify_v2(&tok, &nonce, &device, &username, &mac))
+                        .unwrap_or(false)
+                };
+                if !ok {
+                    let _ = ws
+                        .send(Message::binary(
+                            Frame::AuthFail { reason: "设备令牌无效或已被吊销，请重新加入圈子".into() }.encode()?,
+                        ))
+                        .await;
+                    bail!("auth failed for {username}/{}", &dev_hex[..8]);
+                }
+                ws.send(Message::binary(Frame::AuthOk.encode()?)).await?;
+                Ok((ws, username, device))
+            }
+            _ => bail!("expected Register, Join, or Auth"),
         }
-        ws.send(Message::binary(Frame::AuthOk.encode()?)).await?;
-        Ok((ws, device))
     })
     .await
     .map_err(|_| anyhow!("handshake timeout"))??;
 
-    info!("conn {conn_id} authenticated device {}", hex::encode(device));
-    let (tx, mut rx) = mpsc::channel::<Message>(PEER_QUEUE);
-    hub.peers.lock().unwrap().insert(conn_id, Peer { device, tx: tx.clone() });
+    info!("conn {conn_id} online in circle '{username}' device {}", &hex::encode(device)[..8]);
+    let (tx, rx) = mpsc::channel::<Message>(PEER_QUEUE);
+    let (decisions, answers) = mpsc::channel(16);
+    state.peers.lock().unwrap().insert(
+        conn_id,
+        Peer {
+            username: username.clone(),
+            tx: tx.clone(),
+            decisions,
+        },
+    );
     drop(tx);
-    let (mut sink, stream) = ws.split();
-    let mut stream = stream;
+    let (sink, mut stream) = ws.split();
 
-    let writer = async move {
-        while let Some(m) = rx.recv().await {
-            sink.send(m).await?;
-        }
-        let _ = sink.close().await;
-        Ok::<_, anyhow::Error>(())
-    };
-    let hub2 = hub.clone();
+    let writer = forward_to_peer(sink, rx, answers);
+    let state2 = state.clone();
+    let user2 = username.clone();
     let reader = async move {
         loop {
-            let msg = timeout(IDLE_TIMEOUT, stream.next()).await.map_err(|_| anyhow!("idle timeout"))?;
+            let msg = timeout(IDLE_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| anyhow!("idle timeout"))?;
             let data = match msg {
                 None => return Ok(()),
                 Some(m) => match m? {
@@ -223,13 +499,19 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, hub: Arc<Hu
             };
             match Frame::decode(&data)? {
                 Frame::ClipStart { id, prefix, .. } => {
-                    // Never trust client-provided origin.
                     let f = Frame::ClipStart { id, from: device, prefix };
-                    hub2.broadcast(conn_id, Message::binary(f.encode()?));
+                    state2.broadcast(conn_id, &user2, Message::binary(f.encode()?)).await;
                 }
-                Frame::ClipChunk { .. } | Frame::ClipAbort { .. } => hub2.broadcast(conn_id, Message::Binary(data)),
+                Frame::ClipChunk { .. } | Frame::ClipAbort { .. } => {
+                    state2.broadcast(conn_id, &user2, Message::Binary(data)).await;
+                }
+                Frame::ClipDecision { id, receive } => {
+                    if let Some(peer) = state2.peers.lock().unwrap().get(&conn_id) {
+                        peer.decisions.try_send((id, receive))?;
+                    }
+                }
                 Frame::Ping => {
-                    let tx = hub2.peers.lock().unwrap().get(&conn_id).map(|p| p.tx.clone());
+                    let tx = state2.peers.lock().unwrap().get(&conn_id).map(|p| p.tx.clone());
                     match tx {
                         Some(tx) => {
                             let _ = tx.try_send(Message::binary(Frame::Pong.encode()?));
@@ -258,4 +540,78 @@ where
             _ => continue,
         }
     }
+}
+
+
+async fn forward_to_peer<S>(
+    mut sink: S,
+    mut rx: mpsc::Receiver<Message>,
+    mut answers: mpsc::Receiver<([u8; 16], bool)>,
+) -> Result<()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: Into<anyhow::Error>,
+{
+    // Only the first (encrypted metadata) chunk is unconditional.
+    let mut transfers = HashMap::new();
+    while let Some(m) = rx.recv().await {
+        if let Message::Binary(bytes) = &m {
+            match Frame::decode(bytes)? {
+                Frame::ClipStart { id, .. } => {
+                    if transfers.len() >= 64 { bail!("too many transfers"); }
+                    transfers.insert(id, None);
+                }
+                Frame::ClipAbort { id } => { transfers.remove(&id); }
+                Frame::ClipChunk { id, last, .. } => {
+                    let Some(decision) = transfers.get(&id).copied() else { continue };
+                    if last { transfers.remove(&id); }
+                    match decision {
+                        Some(false) => continue,
+                        Some(true) => {}
+                        None if !last => {
+                            sink.send(m).await.map_err(Into::into)?;
+                            let (reply, receive) = timeout(IDLE_TIMEOUT, answers.recv()).await?
+                                .ok_or_else(|| anyhow!("peer closed"))?;
+                            if reply != id { bail!("unexpected transfer decision"); }
+                            transfers.insert(id, Some(receive));
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        sink.send(m).await.map_err(Into::into)?;
+    }
+    let _ = sink.close().await;
+    Ok::<_, anyhow::Error>(())
+}
+
+#[tokio::test]
+async fn skip_only_cached_payload() {
+    let (tx, rx) = mpsc::channel(16);
+    let (answers, replies) = mpsc::channel(2);
+    for n in [1, 2] {
+        let id = [n;16];
+        for frame in [
+            Frame::ClipStart { id, from: [0;16], prefix: [0;19] },
+            Frame::ClipChunk { id, last: false, data: vec![0] },
+            Frame::ClipChunk { id, last: false, data: vec![1] },
+            Frame::ClipChunk { id, last: true, data: vec![2] },
+        ] {
+            tx.send(Message::binary(frame.encode().unwrap())).await.unwrap();
+        }
+        answers.send((id, n == 2)).await.unwrap();
+    }
+    drop(tx);
+    let mut forwarded = Vec::new();
+    let sink = futures_util::sink::unfold(&mut forwarded, |out, m: Message| {
+        out.push(Frame::decode(&m.into_data()).unwrap());
+        std::future::ready(Ok::<_, anyhow::Error>(out))
+    });
+    forward_to_peer(sink, rx, replies).await.unwrap();
+    assert_eq!(forwarded.len(), 6);
+    assert!(matches!(forwarded[2], Frame::ClipStart { id, .. } if id == [2;16]));
+    assert!(matches!(forwarded[5], Frame::ClipChunk { last: true, .. }));
 }
