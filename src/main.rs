@@ -744,6 +744,64 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     let st = state2.clone();
                     tokio::spawn(async move { st.probe(conn_id, device, target).await });
                 }
+                Frame::KickDevice { target } => {
+                    if target == device {
+                        continue;
+                    }
+                    let target_hex = hex::encode(target);
+                    let removed = {
+                        let mut store = state2.store.lock().unwrap();
+                        let ok = store
+                            .circles
+                            .get_mut(&user2)
+                            .and_then(|c| c.devices.remove(&target_hex))
+                            .is_some();
+                        if ok {
+                            let _ = save_store(&state2.dir, &store);
+                        }
+                        ok
+                    };
+                    if removed {
+                        info!(
+                            "conn {conn_id} kicked device {} from circle '{user2}'",
+                            &target_hex[..8]
+                        );
+                        let kicked_conns: Vec<u64> = {
+                            let mut peers = state2.peers.lock().unwrap();
+                            let ids: Vec<u64> = peers
+                                .iter()
+                                .filter(|(_, p)| p.username == user2 && p.device == target)
+                                .map(|(id, _)| *id)
+                                .collect();
+                            for id in &ids {
+                                peers.remove(id);
+                            }
+                            ids
+                        };
+                        if !kicked_conns.is_empty() {
+                            state2
+                                .direct_routes
+                                .lock()
+                                .unwrap()
+                                .retain(|_, c| !kicked_conns.contains(c));
+                        }
+                    }
+                    let entries = state2.roster(&user2);
+                    if let Ok(encoded) = (Frame::DeviceListResp { devices: entries }).encode() {
+                        let msg = Message::binary(encoded);
+                        let ctrl_targets: Vec<mpsc::Sender<Message>> = {
+                            let peers = state2.peers.lock().unwrap();
+                            peers
+                                .values()
+                                .filter(|p| p.username == user2)
+                                .map(|p| p.ctrl_tx.clone())
+                                .collect()
+                        };
+                        for tx in ctrl_targets {
+                            let _ = tx.try_send(msg.clone());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
