@@ -188,6 +188,7 @@ mod tests {
             run(1, &mac(1), "alice", 1899)?,
             Frame::CircleStatus { remaining: 1 }
         );
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel(1);
         let (tx, _rx) = mpsc::channel(1);
         let (decisions, _) = mpsc::channel(1);
         let (disconnect, mut closed) = tokio::sync::oneshot::channel();
@@ -198,6 +199,7 @@ mod tests {
                 device: [1; 16],
                 capable: false,
                 last_pong_ms: Arc::new(AtomicU64::new(0)),
+                ctrl_tx,
                 tx,
                 decisions,
                 _disconnect: disconnect,

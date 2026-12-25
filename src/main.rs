@@ -41,6 +41,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 const MAX_MSG: usize = sy_proto::CHUNK_SIZE + 1024;
 const PEER_QUEUE: usize = 128;
+const CTRL_QUEUE: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -266,6 +267,9 @@ struct Peer {
     capable: bool,
     /// Last time a Pong was received from this peer (ms). Used for probe liveness.
     last_pong_ms: Arc<AtomicU64>,
+    /// High-priority control frames (Ping/Pong/Probe/DeviceList/DirectReject).
+    ctrl_tx: mpsc::Sender<Message>,
+    /// Bulk data frames (ClipStart/DirectStart/ClipChunk/ClipAbort).
     tx: mpsc::Sender<Message>,
     decisions: mpsc::Sender<([u8; 16], bool)>,
 }
@@ -337,16 +341,16 @@ impl ServerState {
             let peers = self.peers.lock().unwrap();
             let Some(req) = peers.get(&requester_conn) else { return };
             let username = req.username.clone();
-            let requester_tx = req.tx.clone();
+            let requester_tx = req.ctrl_tx.clone();
             let requester_name = self.store.lock().unwrap().circles.get(&username)
                 .and_then(|c| c.devices.get(&hex::encode(requester_dev)))
                 .map(|d| d.name.clone())
                 .unwrap_or_default();
-            // (device_id, tx, last_pong_ms, capable)
+            // (device_id, ctrl_tx, last_pong_ms, capable)
             let targets: Vec<([u8; 16], mpsc::Sender<Message>, Arc<AtomicU64>, bool)> = peers.iter()
                 .filter(|(id, p)| **id != requester_conn && p.username == username)
                 .filter(|(_, p)| target.map_or(true, |t| p.device == t))
-                .map(|(_, p)| (p.device, p.tx.clone(), p.last_pong_ms.clone(), p.capable))
+                .map(|(_, p)| (p.device, p.ctrl_tx.clone(), p.last_pong_ms.clone(), p.capable))
                 .collect();
             (requester_tx, requester_name, targets)
         };
@@ -609,6 +613,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
     .map_err(|_| anyhow!("handshake timeout"))??;
 
     info!("conn {conn_id} online in circle '{username}' device {}", &hex::encode(device)[..8]);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<Message>(CTRL_QUEUE);
     let (tx, rx) = mpsc::channel::<Message>(PEER_QUEUE);
     let (decisions, answers) = mpsc::channel(16);
     let (disconnect, closed) = tokio::sync::oneshot::channel();
@@ -628,15 +633,17 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                 device,
                 capable: false,
                 last_pong_ms: Arc::new(AtomicU64::new(0)),
+                ctrl_tx: ctrl_tx.clone(),
                 tx: tx.clone(),
                 decisions,
             },
         );
     }
+    drop(ctrl_tx);
     drop(tx);
     let (sink, mut stream) = ws.split();
 
-    let writer = forward_to_peer(sink, rx, answers);
+    let writer = forward_to_peer(sink, ctrl_rx, rx, answers);
     let state2 = state.clone();
     let user2 = username.clone();
     let reader = async move {
@@ -669,7 +676,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                             state2.send_to_conn(tc, Message::binary(f.encode()?)).await;
                         }
                         None => {
-                            let tx = state2.peers.lock().unwrap().get(&conn_id).map(|p| p.tx.clone());
+                            let tx = state2.peers.lock().unwrap().get(&conn_id).map(|p| p.ctrl_tx.clone());
                             if let Some(tx) = tx {
                                 let rej = Frame::DirectReject { id, reason: "目标设备未连接".into() };
                                 let _ = tx.try_send(Message::binary(rej.encode()?));
@@ -699,7 +706,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     }
                 }
                 Frame::Ping => {
-                    let tx = state2.peers.lock().unwrap().get(&conn_id).map(|p| p.tx.clone());
+                    let tx = state2.peers.lock().unwrap().get(&conn_id).map(|p| p.ctrl_tx.clone());
                     match tx {
                         Some(tx) => {
                             let _ = tx.try_send(Message::binary(Frame::Pong.encode()?));
@@ -728,7 +735,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                 }
                 Frame::DeviceListReq => {
                     let entries = state2.roster(&user2);
-                    let tx = state2.peers.lock().unwrap().get(&conn_id).map(|p| p.tx.clone());
+                    let tx = state2.peers.lock().unwrap().get(&conn_id).map(|p| p.ctrl_tx.clone());
                     if let Some(tx) = tx {
                         let _ = tx.try_send(Message::binary(Frame::DeviceListResp { devices: entries }.encode()?));
                     }
@@ -764,6 +771,7 @@ where
 
 async fn forward_to_peer<S>(
     mut sink: S,
+    mut ctrl_rx: mpsc::Receiver<Message>,
     mut rx: mpsc::Receiver<Message>,
     mut answers: mpsc::Receiver<([u8; 16], bool)>,
 ) -> Result<()>
@@ -772,8 +780,30 @@ where
     S::Error: Into<anyhow::Error>,
 {
     // Only the first (encrypted metadata) chunk is unconditional.
+    // Control frames always preempt bulk data frames to avoid head-of-line blocking.
     let mut transfers = HashMap::new();
-    while let Some(m) = rx.recv().await {
+    let (mut ctrl_open, mut data_open) = (true, true);
+    while ctrl_open || data_open {
+        let m = tokio::select! {
+            biased;
+            c = ctrl_rx.recv(), if ctrl_open => match c {
+                Some(m) => {
+                    sink.send(m).await.map_err(Into::into)?;
+                    continue;
+                }
+                None => {
+                    ctrl_open = false;
+                    continue;
+                }
+            },
+            d = rx.recv(), if data_open => match d {
+                Some(m) => m,
+                None => {
+                    data_open = false;
+                    continue;
+                }
+            },
+        };
         if let Message::Binary(bytes) = &m {
             match Frame::decode(bytes)? {
                 Frame::ClipStart { id, .. } | Frame::DirectStart { id, .. } => {
@@ -789,8 +819,19 @@ where
                         Some(true) => {}
                         None if !last => {
                             sink.send(m).await.map_err(Into::into)?;
-                            let (reply, receive) = timeout(IDLE_TIMEOUT, answers.recv()).await?
-                                .ok_or_else(|| anyhow!("peer closed"))?;
+                            let deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
+                            let (reply, receive) = loop {
+                                tokio::select! {
+                                    biased;
+                                    c = ctrl_rx.recv(), if ctrl_open => match c {
+                                        Some(cm) => sink.send(cm).await.map_err(Into::into)?,
+                                        None => { ctrl_open = false; }
+                                    },
+                                    ans = tokio::time::timeout_at(deadline, answers.recv()) => {
+                                        break ans?.ok_or_else(|| anyhow!("peer closed"))?;
+                                    }
+                                }
+                            };
                             if reply != id { bail!("unexpected transfer decision"); }
                             transfers.insert(id, Some(receive));
                             continue;
@@ -809,6 +850,7 @@ where
 
 #[tokio::test]
 async fn skip_only_cached_payload() {
+    let (_ctrl_tx, ctrl_rx) = mpsc::channel(16);
     let (tx, rx) = mpsc::channel(16);
     let (answers, replies) = mpsc::channel(2);
     for n in [1, 2] {
@@ -823,14 +865,42 @@ async fn skip_only_cached_payload() {
         }
         answers.send((id, n == 2)).await.unwrap();
     }
+    drop(_ctrl_tx);
     drop(tx);
     let mut forwarded = Vec::new();
     let sink = futures_util::sink::unfold(&mut forwarded, |out, m: Message| {
         out.push(Frame::decode(&m.into_data()).unwrap());
         std::future::ready(Ok::<_, anyhow::Error>(out))
     });
-    forward_to_peer(sink, rx, replies).await.unwrap();
+    forward_to_peer(sink, ctrl_rx, rx, replies).await.unwrap();
     assert_eq!(forwarded.len(), 6);
     assert!(matches!(forwarded[2], Frame::ClipStart { id, .. } if id == [2;16]));
     assert!(matches!(forwarded[5], Frame::ClipChunk { last: true, .. }));
+}
+
+#[tokio::test]
+async fn control_frames_preempt_bulk_data() {
+    let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
+    let (tx, rx) = mpsc::channel(16);
+    let (answers, replies) = mpsc::channel(2);
+    let id = [9; 16];
+    for frame in [
+        Frame::ClipStart { id, from: [0; 16], prefix: [0; 19] },
+        Frame::ClipChunk { id, last: false, data: vec![0] },
+        Frame::ClipChunk { id, last: true, data: vec![1] },
+    ] {
+        tx.send(Message::binary(frame.encode().unwrap())).await.unwrap();
+    }
+    ctrl_tx.send(Message::binary(Frame::Ping.encode().unwrap())).await.unwrap();
+    answers.send((id, true)).await.unwrap();
+    drop(ctrl_tx);
+    drop(tx);
+    let mut forwarded = Vec::new();
+    let sink = futures_util::sink::unfold(&mut forwarded, |out, m: Message| {
+        out.push(Frame::decode(&m.into_data()).unwrap());
+        std::future::ready(Ok::<_, anyhow::Error>(out))
+    });
+    forward_to_peer(sink, ctrl_rx, rx, replies).await.unwrap();
+    assert!(matches!(forwarded.first(), Some(Frame::Ping)));
+    assert_eq!(forwarded.len(), 4);
 }
