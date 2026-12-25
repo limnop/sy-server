@@ -20,10 +20,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sy_proto::crypto;
 use sy_proto::totp;
-use sy_proto::{Frame, PROTOCOL_VERSION, validate_username};
+use sy_proto::{DeviceEntry, Frame, ProbeEntry, PROTOCOL_VERSION, validate_username};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -66,6 +66,10 @@ struct DeviceRecord {
     name: String,
     token: String,
     created_unix: u64,
+    #[serde(default)]
+    device_type: String,
+    #[serde(default)]
+    os: String,
 }
 
 fn opt(args: &[String], name: &str) -> Option<String> {
@@ -76,6 +80,13 @@ fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
@@ -242,6 +253,11 @@ fn delete_user(dir: &Path, username: &str) -> Result<()> {
 struct Peer {
     _disconnect: tokio::sync::oneshot::Sender<()>,
     username: String,
+    device: [u8; 16],
+    /// Set once the peer declares DeviceInfo (probe-aware client).
+    capable: bool,
+    /// Last time a Pong was received from this peer (ms). Used for probe liveness.
+    last_pong_ms: Arc<AtomicU64>,
     tx: mpsc::Sender<Message>,
     decisions: mpsc::Sender<([u8; 16], bool)>,
 }
@@ -250,6 +266,8 @@ struct ServerState {
     dir: PathBuf,
     store: Mutex<CircleStore>,
     peers: Mutex<HashMap<u64, Peer>>,
+    /// Targeted transfer routing: clip id -> destination conn id.
+    direct_routes: Mutex<HashMap<[u8; 16], u64>>,
 }
 
 impl ServerState {
@@ -268,6 +286,90 @@ impl ServerState {
                 warn!("dropping slow/closed peer {id}");
             }
         }
+    }
+
+    fn direct_target(&self, id: [u8; 16]) -> Option<u64> {
+        self.direct_routes.lock().unwrap().get(&id).copied()
+    }
+
+    async fn send_to_conn(&self, conn: u64, msg: Message) {
+        let tx = self.peers.lock().unwrap().get(&conn).map(|p| p.tx.clone());
+        if let Some(tx) = tx {
+            if !matches!(timeout(IDLE_TIMEOUT, tx.send(msg)).await, Ok(Ok(()))) {
+                self.peers.lock().unwrap().remove(&conn);
+                self.direct_routes.lock().unwrap().retain(|_, &mut c| c != conn);
+            }
+        }
+    }
+
+    /// Static roster of a circle's registered devices (no online state).
+    fn roster(&self, username: &str) -> Vec<DeviceEntry> {
+        let store = self.store.lock().unwrap();
+        let Some(circle) = store.circles.get(username) else { return Vec::new() };
+        let mut entries: Vec<DeviceEntry> = circle.devices.iter().filter_map(|(id_hex, rec)| {
+            let device_id: [u8; 16] = hex::decode(id_hex).ok()?.try_into().ok()?;
+            Some(DeviceEntry {
+                device_id,
+                name: rec.name.clone(),
+                device_type: rec.device_type.clone(),
+                os: rec.os.clone(),
+                joined_unix: rec.created_unix,
+            })
+        }).collect();
+        entries.sort_by(|a, b| a.joined_unix.cmp(&b.joined_unix).then(a.device_id.cmp(&b.device_id)));
+        entries
+    }
+
+    /// One-shot liveness probe. Pings each target and waits up to 5s for a Pong;
+    /// a live connection counts as a response. Results go only to the requester.
+    /// Capable targets also get a ProbeNotice so their UI can animate.
+    async fn probe(&self, requester_conn: u64, requester_dev: [u8; 16], target: Option<[u8; 16]>) {
+        let start_ms = now_unix_ms();
+        let (requester_tx, requester_name, targets) = {
+            let peers = self.peers.lock().unwrap();
+            let Some(req) = peers.get(&requester_conn) else { return };
+            let username = req.username.clone();
+            let requester_tx = req.tx.clone();
+            let requester_name = self.store.lock().unwrap().circles.get(&username)
+                .and_then(|c| c.devices.get(&hex::encode(requester_dev)))
+                .map(|d| d.name.clone())
+                .unwrap_or_default();
+            // (device_id, tx, last_pong_ms, capable)
+            let targets: Vec<([u8; 16], mpsc::Sender<Message>, Arc<AtomicU64>, bool)> = peers.iter()
+                .filter(|(id, p)| **id != requester_conn && p.username == username)
+                .filter(|(_, p)| target.map_or(true, |t| p.device == t))
+                .map(|(_, p)| (p.device, p.tx.clone(), p.last_pong_ms.clone(), p.capable))
+                .collect();
+            (requester_tx, requester_name, targets)
+        };
+        if targets.is_empty() {
+            let _ = requester_tx.try_send(Message::binary(Frame::ProbeResult { results: Vec::new() }.encode().unwrap()));
+            return;
+        }
+        for (_, tx, _, capable) in &targets {
+            let _ = tx.try_send(Message::binary(Frame::Ping.encode().unwrap()));
+            if *capable {
+                let notice = Frame::ProbeNotice { requester: requester_dev, requester_name: requester_name.clone() };
+                let _ = tx.try_send(Message::binary(notice.encode().unwrap()));
+            }
+        }
+        let mut responded: HashMap<[u8; 16], u64> = HashMap::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && responded.len() < targets.len() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = now_unix_ms();
+            for (dev, _, last_pong, _) in &targets {
+                if !responded.contains_key(dev) && last_pong.load(Ordering::Relaxed) >= start_ms {
+                    responded.insert(*dev, now);
+                }
+            }
+        }
+        let results: Vec<ProbeEntry> = targets.iter().map(|(dev, _, _, _)| ProbeEntry {
+            device_id: *dev,
+            responded: responded.contains_key(dev),
+            unix_ms: responded.get(dev).copied().unwrap_or(start_ms),
+        }).collect();
+        let _ = requester_tx.try_send(Message::binary(Frame::ProbeResult { results }.encode().unwrap()));
     }
 }
 
@@ -299,6 +401,7 @@ async fn run(dir: &Path) -> Result<()> {
         dir: dir.to_path_buf(),
         store: Mutex::new(store),
         peers: Mutex::new(HashMap::new()),
+        direct_routes: Mutex::new(HashMap::new()),
     });
     state.expire(now_unix_secs())?;
     let timer = state.clone();
@@ -320,6 +423,7 @@ async fn run(dir: &Path) -> Result<()> {
                 Err(e) => info!("conn {conn_id} {addr} ended: {e:#}"),
             }
             state.peers.lock().unwrap().remove(&conn_id);
+            state.direct_routes.lock().unwrap().retain(|_, &mut c| c != conn_id);
         });
     }
 }
@@ -379,6 +483,8 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                             name: device_name.trim().chars().take(48).collect(),
                             token: hex::encode(device_token),
                             created_unix: now_unix_secs(),
+                            device_type: String::new(),
+                            os: String::new(),
                         },
                     );
                     store.circles.insert(
@@ -440,6 +546,8 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                             name: device_name.trim().chars().take(48).collect(),
                             token: hex::encode(device_token),
                             created_unix: now_unix_secs(),
+                            device_type: String::new(),
+                            os: String::new(),
                         },
                     );
                     save_store(&state.dir, &store).map_err(|e| e.to_string())?;
@@ -509,6 +617,9 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
             Peer {
                 _disconnect: disconnect,
                 username: username.clone(),
+                device,
+                capable: false,
+                last_pong_ms: Arc::new(AtomicU64::new(0)),
                 tx: tx.clone(),
                 decisions,
             },
@@ -538,8 +649,41 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     let f = Frame::ClipStart { id, from: device, prefix };
                     state2.broadcast(conn_id, &user2, Message::binary(f.encode()?)).await;
                 }
-                Frame::ClipChunk { .. } | Frame::ClipAbort { .. } => {
-                    state2.broadcast(conn_id, &user2, Message::Binary(data)).await;
+                Frame::DirectStart { id, prefix, target, .. } => {
+                    let f = Frame::DirectStart { id, from: device, target, prefix };
+                    let target_conn = {
+                        let peers = state2.peers.lock().unwrap();
+                        peers.iter().find(|(_, p)| p.username == user2 && p.device == target).map(|(c, _)| *c)
+                    };
+                    match target_conn {
+                        Some(tc) => {
+                            state2.direct_routes.lock().unwrap().insert(id, tc);
+                            state2.send_to_conn(tc, Message::binary(f.encode()?)).await;
+                        }
+                        None => {
+                            let tx = state2.peers.lock().unwrap().get(&conn_id).map(|p| p.tx.clone());
+                            if let Some(tx) = tx {
+                                let rej = Frame::DirectReject { id, reason: "目标设备未连接".into() };
+                                let _ = tx.try_send(Message::binary(rej.encode()?));
+                            }
+                        }
+                    }
+                }
+                Frame::ClipChunk { id, last, .. } => {
+                    if let Some(tc) = state2.direct_target(id) {
+                        state2.send_to_conn(tc, Message::Binary(data)).await;
+                        if last { state2.direct_routes.lock().unwrap().remove(&id); }
+                    } else {
+                        state2.broadcast(conn_id, &user2, Message::Binary(data)).await;
+                    }
+                }
+                Frame::ClipAbort { id } => {
+                    if let Some(tc) = state2.direct_target(id) {
+                        state2.send_to_conn(tc, Message::Binary(data)).await;
+                        state2.direct_routes.lock().unwrap().remove(&id);
+                    } else {
+                        state2.broadcast(conn_id, &user2, Message::Binary(data)).await;
+                    }
                 }
                 Frame::ClipDecision { id, receive } => {
                     if let Some(peer) = state2.peers.lock().unwrap().get(&conn_id) {
@@ -554,6 +698,36 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                         }
                         None => bail!("evicted"),
                     }
+                }
+                Frame::Pong => {
+                    if let Some(peer) = state2.peers.lock().unwrap().get(&conn_id) {
+                        peer.last_pong_ms.store(now_unix_ms(), Ordering::Relaxed);
+                    }
+                }
+                Frame::DeviceInfo { device_type, os } => {
+                    let dev_hex = hex::encode(device);
+                    {
+                        let mut store = state2.store.lock().unwrap();
+                        if let Some(rec) = store.circles.get_mut(&user2).and_then(|c| c.devices.get_mut(&dev_hex)) {
+                            rec.device_type = device_type.chars().take(16).collect();
+                            rec.os = os.chars().take(48).collect();
+                        }
+                        let _ = save_store(&state2.dir, &store);
+                    }
+                    if let Some(peer) = state2.peers.lock().unwrap().get_mut(&conn_id) {
+                        peer.capable = true;
+                    }
+                }
+                Frame::DeviceListReq => {
+                    let entries = state2.roster(&user2);
+                    let tx = state2.peers.lock().unwrap().get(&conn_id).map(|p| p.tx.clone());
+                    if let Some(tx) = tx {
+                        let _ = tx.try_send(Message::binary(Frame::DeviceListResp { devices: entries }.encode()?));
+                    }
+                }
+                Frame::ProbeReq { target } => {
+                    let st = state2.clone();
+                    tokio::spawn(async move { st.probe(conn_id, device, target).await });
                 }
                 _ => {}
             }
@@ -594,7 +768,7 @@ where
     while let Some(m) = rx.recv().await {
         if let Message::Binary(bytes) = &m {
             match Frame::decode(bytes)? {
-                Frame::ClipStart { id, .. } => {
+                Frame::ClipStart { id, .. } | Frame::DirectStart { id, .. } => {
                     if transfers.len() >= 64 { bail!("too many transfers"); }
                     transfers.insert(id, None);
                 }

@@ -136,6 +136,8 @@ mod tests {
                     name: "test".into(),
                     token: hex::encode([2; 32]),
                     created_unix: 1,
+                    device_type: String::new(),
+                    os: String::new(),
                 },
             )]),
             last_schedule_step: None,
@@ -150,6 +152,7 @@ mod tests {
             dir,
             store: Mutex::new(store),
             peers: Mutex::default(),
+            direct_routes: Mutex::default(),
         })
     }
     fn mac(action: u8) -> String {
@@ -192,6 +195,9 @@ mod tests {
             1,
             Peer {
                 username: "alice".into(),
+                device: [1; 16],
+                capable: false,
+                last_pong_ms: Arc::new(AtomicU64::new(0)),
                 tx,
                 decisions,
                 _disconnect: disconnect,
