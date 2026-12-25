@@ -91,7 +91,7 @@ impl ServerState {
         };
         let old = (c.delete_at, c.last_schedule_step);
         if action == 1 {
-            ensure!(confirmation == user, "请重新输入圈名确认");
+            ensure!(confirmation == user, "请重新输入圈子名确认");
             if c.delete_at.is_none() {
                 if let Some(step) = step {
                     ensure!(

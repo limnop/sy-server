@@ -7,8 +7,8 @@
 //!   sy-server run  --dir DIR
 //!   sy-server fingerprint --dir DIR
 //!   sy-server users --dir DIR
-//!   sy-server revoke --dir DIR <username> <device_id_prefix>
-//!   sy-server del-user --dir DIR <username>
+//!   sy-server revoke --dir DIR <circle-name> <device_id_prefix>
+//!   sy-server del-user --dir DIR <circle-name>
 
 mod lifecycle;
 use anyhow::{Context, Result, anyhow, bail};
@@ -98,20 +98,20 @@ fn main() -> Result<()> {
         Some("revoke") => {
             let positional: Vec<&str> = positional_args(&args[2..]);
             if positional.len() < 2 {
-                bail!("usage: sy-server revoke --dir DIR <username> <device_id_prefix>");
+                bail!("usage: sy-server revoke --dir DIR <circle-name> <device_id_prefix>");
             }
             revoke_device(&dir, positional[0], positional[1])
         }
         Some("del-user") => {
             let positional: Vec<&str> = positional_args(&args[2..]);
             if positional.is_empty() {
-                bail!("usage: sy-server del-user --dir DIR <username>");
+                bail!("usage: sy-server del-user --dir DIR <circle-name>");
             }
             delete_user(&dir, positional[0])
         }
         _ => {
             eprintln!(
-                "usage:\n  sy-server init --dir DIR [--listen ADDR] [--force]\n  sy-server run --dir DIR\n  sy-server fingerprint --dir DIR\n  sy-server users --dir DIR\n  sy-server revoke --dir DIR <username> <device_id_prefix>\n  sy-server del-user --dir DIR <username>"
+                "usage:\n  sy-server init --dir DIR [--listen ADDR] [--force]\n  sy-server run --dir DIR\n  sy-server fingerprint --dir DIR\n  sy-server users --dir DIR\n  sy-server revoke --dir DIR <circle-name> <device_id_prefix>\n  sy-server del-user --dir DIR <circle-name>"
             );
             std::process::exit(2)
         }
@@ -359,13 +359,13 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     Ok(u) => u,
                     Err(msg) => {
                         let _ = ws.send(Message::binary(Frame::AuthFail { reason: msg.into() }.encode()?)).await;
-                        bail!("invalid username: {msg}");
+                        bail!("invalid circle name: {msg}");
                     }
                 };
                 let reg_res: std::result::Result<([u8; 32], [u8; 32], String, String), String> = (|| {
                     let mut store = state.store.lock().unwrap();
                     if store.circles.contains_key(&username) {
-                        return Err(format!("用户名 '{username}' 已存在，不允许重复"));
+                        return Err(format!("圈子名 '{username}' 已存在，不允许重复"));
                     }
                     let enc_key: [u8; 32] = sy_proto::random_bytes().map_err(|e| e.to_string())?;
                     let device_token: [u8; 32] = sy_proto::random_bytes().map_err(|e| e.to_string())?;
@@ -420,13 +420,13 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     Ok(u) => u,
                     Err(msg) => {
                         let _ = ws.send(Message::binary(Frame::AuthFail { reason: msg.into() }.encode()?)).await;
-                        bail!("invalid username: {msg}");
+                        bail!("invalid circle name: {msg}");
                     }
                 };
                 let join_res: std::result::Result<([u8; 32], [u8; 32]), String> = (|| {
                     let mut store = state.store.lock().unwrap();
                     let Some(circle) = store.circles.get_mut(&username) else {
-                        return Err(format!("用户名 '{username}' 不存在"));
+                        return Err(format!("圈子名 '{username}' 不存在"));
                     };
                     circle.check_code(&totp_code, now_unix_secs()).map_err(|e| e.to_string())?;
                     let enc_key: [u8; 32] = hex::decode(&circle.enc_key)
@@ -461,7 +461,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     Ok(u) => u,
                     Err(msg) => {
                         let _ = ws.send(Message::binary(Frame::AuthFail { reason: msg.into() }.encode()?)).await;
-                        bail!("invalid username: {msg}");
+                        bail!("invalid circle name: {msg}");
                     }
                 };
                 let authenticated = {
