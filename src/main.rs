@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sy_proto::crypto;
 use sy_proto::totp;
-use sy_proto::{DeviceEntry, Frame, ProbeEntry, PROTOCOL_VERSION, validate_username};
+use sy_proto::{DeviceEntry, Frame, ProbeEntry, RelayEndpoint, PROTOCOL_VERSION, validate_username};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -44,10 +44,26 @@ const PEER_QUEUE: usize = 128;
 const CTRL_QUEUE: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const RELAY_TICKET_TTL_SECS: u64 = 6 * 3600;
+const ROUTE_TTL: Duration = Duration::from_secs(600);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ServerRole {
+    #[default]
+    Core,
+    Relay,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 struct ServerConfig {
     listen: String,
+    #[serde(default)]
+    role: ServerRole,
+    #[serde(default)]
+    cluster_secret: Option<String>,
+    #[serde(default)]
+    relays: Vec<RelayEndpoint>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -198,7 +214,12 @@ fn init(dir: &Path, listen: String, force: bool) -> Result<()> {
         bail!("{} already initialized (use --force to regenerate TLS cert)", dir.display());
     }
     std::fs::create_dir_all(dir)?;
-    let cfg = ServerConfig { listen };
+    let cfg = ServerConfig {
+        listen,
+        role: ServerRole::Core,
+        cluster_secret: None,
+        relays: Vec::new(),
+    };
     write_private(&dir.join("config.toml"), toml::to_string(&cfg)?.as_bytes())?;
 
     let ck = rcgen::generate_simple_self_signed(vec!["sy-server".to_string()])?;
@@ -265,6 +286,8 @@ struct Peer {
     device: [u8; 16],
     /// Set once the peer declares DeviceInfo (probe-aware client).
     capable: bool,
+    /// Set once the peer sends ClusterRelaysReq (understands v0.2+ frames such as TransferDone).
+    v2_ctrl: bool,
     /// Last time a Pong was received from this peer (ms). Used for probe liveness.
     last_pong_ms: Arc<AtomicU64>,
     /// High-priority control frames (Ping/Pong/Probe/DeviceList/DirectReject).
@@ -274,12 +297,25 @@ struct Peer {
     decisions: mpsc::Sender<([u8; 16], bool)>,
 }
 
+#[derive(Clone, Copy)]
+enum RouteTarget {
+    /// Forward only to this connection id.
+    Conn(u64),
+    /// Targeted transfer whose destination is not connected to this relay: drop chunks, never broadcast.
+    Drop,
+}
+
 struct ServerState {
     dir: PathBuf,
+    role: ServerRole,
+    cluster_secret: Option<[u8; 32]>,
+    relays: Vec<RelayEndpoint>,
     store: Mutex<CircleStore>,
     peers: Mutex<HashMap<u64, Peer>>,
-    /// Targeted transfer routing: clip id -> destination conn id.
-    direct_routes: Mutex<HashMap<[u8; 16], u64>>,
+    /// Targeted transfer routing: clip id -> (route target, inserted_at).
+    direct_routes: Mutex<HashMap<[u8; 16], (RouteTarget, Instant)>>,
+    /// Original sender conn id for in-flight items (used to route TransferDone stage=1 back to sender).
+    item_senders: Mutex<HashMap<[u8; 16], (u64, Instant)>>,
 }
 
 impl ServerState {
@@ -300,8 +336,31 @@ impl ServerState {
         }
     }
 
-    fn direct_target(&self, id: [u8; 16]) -> Option<u64> {
-        self.direct_routes.lock().unwrap().get(&id).copied()
+    fn set_direct_route(&self, id: [u8; 16], target: RouteTarget) {
+        let mut routes = self.direct_routes.lock().unwrap();
+        let now = Instant::now();
+        if routes.len() >= 1024 {
+            routes.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < ROUTE_TTL);
+        }
+        routes.insert(id, (target, now));
+    }
+
+    fn direct_target(&self, id: [u8; 16]) -> Option<RouteTarget> {
+        self.direct_routes.lock().unwrap().get(&id).map(|(t, _)| *t)
+    }
+
+    fn set_item_sender(&self, id: [u8; 16], conn: u64) {
+        let mut senders = self.item_senders.lock().unwrap();
+        let now = Instant::now();
+        if senders.len() >= 1024 {
+            senders.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < ROUTE_TTL);
+        }
+        senders.insert(id, (conn, now));
+    }
+
+    fn remove_routes_for_conn(&self, conn: u64) {
+        self.direct_routes.lock().unwrap().retain(|_, (t, _)| !matches!(t, RouteTarget::Conn(c) if *c == conn));
+        self.item_senders.lock().unwrap().retain(|_, (c, _)| *c != conn);
     }
 
     async fn send_to_conn(&self, conn: u64, msg: Message) {
@@ -309,7 +368,7 @@ impl ServerState {
         if let Some(tx) = tx {
             if !matches!(timeout(IDLE_TIMEOUT, tx.send(msg)).await, Ok(Ok(()))) {
                 self.peers.lock().unwrap().remove(&conn);
-                self.direct_routes.lock().unwrap().retain(|_, &mut c| c != conn);
+                self.remove_routes_for_conn(conn);
             }
         }
     }
@@ -389,7 +448,22 @@ async fn run(dir: &Path) -> Result<()> {
     let cfg: ServerConfig = toml::from_str(
         &std::fs::read_to_string(dir.join("config.toml")).context("config.toml (run init first)")?,
     )?;
-    let store = load_store(dir)?;
+    let cluster_secret = match cfg.cluster_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let bytes = hex::decode(s).context("cluster_secret must be valid hex")?;
+            let arr: [u8; 32] = bytes.try_into().map_err(|_| anyhow!("cluster_secret must be 32 bytes (64 hex chars)"))?;
+            Some(arr)
+        }
+        None => None,
+    };
+    if cfg.role == ServerRole::Relay && cluster_secret.is_none() {
+        bail!("relay role requires a 32-byte hex cluster_secret in config.toml");
+    }
+    let store = if cfg.role == ServerRole::Core {
+        load_store(dir)?
+    } else {
+        CircleStore::default()
+    };
 
     let cert = rustls_pki_types::CertificateDer::from(std::fs::read(dir.join("cert.der"))?);
     let key = rustls_pki_types::PrivateKeyDer::try_from(std::fs::read(dir.join("key.der"))?)
@@ -403,26 +477,34 @@ async fn run(dir: &Path) -> Result<()> {
 
     let listener = TcpListener::bind(&cfg.listen).await?;
     info!(
-        "listening on {} (v{}) fingerprint {} ({} circle(s))",
+        "listening on {} (v{}, role={:?}, relays={}) fingerprint {} ({} circle(s))",
         cfg.listen,
         PROTOCOL_VERSION,
+        cfg.role,
+        cfg.relays.len(),
         fingerprint_of_file(&dir.join("cert.der"))?,
         store.circles.len()
     );
     let state = Arc::new(ServerState {
         dir: dir.to_path_buf(),
+        role: cfg.role,
+        cluster_secret,
+        relays: cfg.relays,
         store: Mutex::new(store),
         peers: Mutex::new(HashMap::new()),
         direct_routes: Mutex::new(HashMap::new()),
+        item_senders: Mutex::new(HashMap::new()),
     });
-    state.expire(now_unix_secs())?;
-    let timer = state.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            if let Err(e) = timer.expire(now_unix_secs()) { warn!("circle expiry: {e}"); }
-        }
-    });
+    if state.role == ServerRole::Core {
+        state.expire(now_unix_secs())?;
+        let timer = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if let Err(e) = timer.expire(now_unix_secs()) { warn!("circle expiry: {e}"); }
+            }
+        });
+    }
     let next_id = AtomicU64::new(1);
     loop {
         let (tcp, addr) = listener.accept().await?;
@@ -435,7 +517,7 @@ async fn run(dir: &Path) -> Result<()> {
                 Err(e) => info!("conn {conn_id} {addr} ended: {e:#}"),
             }
             state.peers.lock().unwrap().remove(&conn_id);
-            state.direct_routes.lock().unwrap().retain(|_, &mut c| c != conn_id);
+            state.remove_routes_for_conn(conn_id);
         });
     }
 }
@@ -444,7 +526,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
     let ws_cfg = WebSocketConfig::default()
         .max_message_size(Some(MAX_MSG))
         .max_frame_size(Some(MAX_MSG));
-    let (ws, username, device, session_token) = timeout(HANDSHAKE_TIMEOUT, async {
+    let (ws, username, device, session_token, relay_expires) = timeout(HANDSHAKE_TIMEOUT, async {
         let tls = acceptor.accept(tcp).await?;
         let mut ws = tokio_tungstenite::accept_async_with_config(tls, Some(ws_cfg)).await?;
         let device = match next_frame(&mut ws).await? {
@@ -462,6 +544,38 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
         let nonce: [u8; 32] = sy_proto::random_bytes()?;
         ws.send(Message::binary(Frame::Challenge { nonce }.encode()?)).await?;
         let dev_hex = hex::encode(device);
+
+        if state.role == ServerRole::Relay {
+            match next_frame(&mut ws).await? {
+                Frame::RelayLogin { username: raw_user, device_id, ticket, expires_unix } => {
+                    let username = match validate_username(&raw_user) {
+                        Ok(u) => u,
+                        Err(msg) => {
+                            let _ = ws.send(Message::binary(Frame::AuthFail { reason: msg.into() }.encode()?)).await;
+                            bail!("invalid circle name: {msg}");
+                        }
+                    };
+                    let secret = state.cluster_secret.ok_or_else(|| anyhow!("missing cluster_secret"))?;
+                    let now = now_unix_secs();
+                    if device_id != device || expires_unix <= now
+                        || !crypto::relay_ticket_verify(&secret, &username, &device, expires_unix, &ticket)
+                    {
+                        let _ = ws.send(Message::binary(
+                            Frame::AuthFail { reason: "中继票据无效或已过期".into() }.encode()?,
+                        )).await;
+                        bail!("relay ticket rejected for {username}/{}", &dev_hex[..8]);
+                    }
+                    ws.send(Message::binary(Frame::AuthOk.encode()?)).await?;
+                    return Ok((ws, username, device, None, Some(expires_unix)));
+                }
+                _ => {
+                    let _ = ws.send(Message::binary(
+                        Frame::AuthFail { reason: "此节点为协同中继，请连接核心主服".into() }.encode()?,
+                    )).await;
+                    bail!("expected RelayLogin on relay node");
+                }
+            }
+        }
 
         match next_frame(&mut ws).await? {
             Frame::CircleControl { username, action, proof, confirmation } => {
@@ -531,7 +645,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     .encode()?,
                 ))
                 .await?;
-                Ok((ws, username, device, device_token))
+                Ok((ws, username, device, Some(device_token), None))
             }
             Frame::Join { username: raw_user, totp_code, device_name } => {
                 let username = match validate_username(&raw_user) {
@@ -574,7 +688,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                 };
                 info!("conn {conn_id} joined circle '{username}' via TOTP, device {}", &dev_hex[..8]);
                 ws.send(Message::binary(Frame::JoinOk { device_token, enc_key }.encode()?)).await?;
-                Ok((ws, username, device, device_token))
+                Ok((ws, username, device, Some(device_token), None))
             }
             Frame::Auth { username: raw_user, mac } => {
                 let username = match validate_username(&raw_user) {
@@ -604,7 +718,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     bail!("auth failed for {username}/{}", &dev_hex[..8]);
                 };
                 ws.send(Message::binary(Frame::AuthOk.encode()?)).await?;
-                Ok((ws, username, device, device_token))
+                Ok((ws, username, device, Some(device_token), None))
             }
             _ => bail!("expected Register, Join, or Auth"),
         }
@@ -618,13 +732,16 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
     let (decisions, answers) = mpsc::channel(16);
     let (disconnect, closed) = tokio::sync::oneshot::channel();
     {
-        // Expiry and admission take the same locks in the same order.
-        let store = state.store.lock().unwrap();
-        let authorized = store.circles.get(&username)
-            .filter(|c| c.active(now_unix_secs()))
-            .and_then(|c| c.devices.get(&hex::encode(device)))
-            .is_some_and(|d| d.token == hex::encode(session_token));
-        if !authorized { bail!("stale session"); }
+        if state.role == ServerRole::Core {
+            // Expiry and admission take the same locks in the same order.
+            let store = state.store.lock().unwrap();
+            let token_hex = session_token.map(hex::encode).unwrap_or_default();
+            let authorized = store.circles.get(&username)
+                .filter(|c| c.active(now_unix_secs()))
+                .and_then(|c| c.devices.get(&hex::encode(device)))
+                .is_some_and(|d| d.token == token_hex);
+            if !authorized { bail!("stale session"); }
+        }
         state.peers.lock().unwrap().insert(
             conn_id,
             Peer {
@@ -632,6 +749,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                 username: username.clone(),
                 device,
                 capable: false,
+                v2_ctrl: false,
                 last_pong_ms: Arc::new(AtomicU64::new(0)),
                 ctrl_tx: ctrl_tx.clone(),
                 tx: tx.clone(),
@@ -643,7 +761,8 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
     drop(tx);
     let (sink, mut stream) = ws.split();
 
-    let writer = forward_to_peer(sink, ctrl_rx, rx, answers);
+    let is_relay = state.role == ServerRole::Relay;
+    let writer = forward_to_peer(sink, ctrl_rx, rx, answers, is_relay);
     let state2 = state.clone();
     let user2 = username.clone();
     let reader = async move {
@@ -659,20 +778,84 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     _ => continue,
                 },
             };
-            match Frame::decode(&data)? {
+            if let Some(exp) = relay_expires {
+                if now_unix_secs() > exp {
+                    bail!("relay ticket expired");
+                }
+            }
+            let frame = Frame::decode(&data)?;
+            if is_relay {
+                match frame {
+                    Frame::RelayRoute { id, target } => {
+                        match target {
+                            Some(target_dev) => {
+                                let tc = {
+                                    let peers = state2.peers.lock().unwrap();
+                                    peers.iter()
+                                        .find(|(_, p)| p.username == user2 && p.device == target_dev)
+                                        .map(|(c, _)| *c)
+                                };
+                                let rt = tc.map(RouteTarget::Conn).unwrap_or(RouteTarget::Drop);
+                                state2.set_direct_route(id, rt);
+                            }
+                            None => {
+                                state2.direct_routes.lock().unwrap().remove(&id);
+                            }
+                        }
+                    }
+                    Frame::ClipChunkSeq { id, .. } => {
+                        match state2.direct_target(id) {
+                            Some(RouteTarget::Conn(tc)) => state2.send_to_conn(tc, Message::Binary(data)).await,
+                            Some(RouteTarget::Drop) => {}
+                            None => state2.broadcast(conn_id, &user2, Message::Binary(data)).await,
+                        }
+                    }
+                    Frame::ClipAbort { id } => {
+                        let rt = state2.direct_routes.lock().unwrap().remove(&id).map(|(t, _)| t);
+                        match rt {
+                            Some(RouteTarget::Conn(tc)) => state2.send_to_conn(tc, Message::Binary(data)).await,
+                            Some(RouteTarget::Drop) => {}
+                            None => state2.broadcast(conn_id, &user2, Message::Binary(data)).await,
+                        }
+                    }
+                    Frame::Ping => {
+                        let tx = state2.peers.lock().unwrap().get(&conn_id).map(|p| p.ctrl_tx.clone());
+                        match tx {
+                            Some(tx) => { let _ = tx.try_send(Message::binary(Frame::Pong.encode()?)); }
+                            None => bail!("evicted"),
+                        }
+                    }
+                    Frame::Pong => {
+                        if let Some(peer) = state2.peers.lock().unwrap().get(&conn_id) {
+                            peer.last_pong_ms.store(now_unix_ms(), Ordering::Relaxed);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            match frame {
                 Frame::ClipStart { id, prefix, .. } => {
+                    state2.set_item_sender(id, conn_id);
                     let f = Frame::ClipStart { id, from: device, prefix };
                     state2.broadcast(conn_id, &user2, Message::binary(f.encode()?)).await;
                 }
                 Frame::DirectStart { id, prefix, target, .. } => {
+                    state2.set_item_sender(id, conn_id);
                     let f = Frame::DirectStart { id, from: device, target, prefix };
+                    if target == [0u8; 16] {
+                        // All-zero target: broadcast direct file transfer to all other peers in circle.
+                        state2.direct_routes.lock().unwrap().remove(&id);
+                        state2.broadcast(conn_id, &user2, Message::binary(f.encode()?)).await;
+                        continue;
+                    }
                     let target_conn = {
                         let peers = state2.peers.lock().unwrap();
                         peers.iter().find(|(_, p)| p.username == user2 && p.device == target).map(|(c, _)| *c)
                     };
                     match target_conn {
                         Some(tc) => {
-                            state2.direct_routes.lock().unwrap().insert(id, tc);
+                            state2.set_direct_route(id, RouteTarget::Conn(tc));
                             state2.send_to_conn(tc, Message::binary(f.encode()?)).await;
                         }
                         None => {
@@ -685,19 +868,95 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                     }
                 }
                 Frame::ClipChunk { id, last, .. } => {
-                    if let Some(tc) = state2.direct_target(id) {
-                        state2.send_to_conn(tc, Message::Binary(data)).await;
-                        if last { state2.direct_routes.lock().unwrap().remove(&id); }
-                    } else {
-                        state2.broadcast(conn_id, &user2, Message::Binary(data)).await;
+                    match state2.direct_target(id) {
+                        Some(RouteTarget::Conn(tc)) => {
+                            state2.send_to_conn(tc, Message::Binary(data)).await;
+                            if last { state2.direct_routes.lock().unwrap().remove(&id); }
+                        }
+                        Some(RouteTarget::Drop) => {}
+                        None => {
+                            state2.broadcast(conn_id, &user2, Message::Binary(data)).await;
+                        }
+                    }
+                }
+                Frame::ClipChunkSeq { id, .. } => {
+                    match state2.direct_target(id) {
+                        Some(RouteTarget::Conn(tc)) => state2.send_to_conn(tc, Message::Binary(data)).await,
+                        Some(RouteTarget::Drop) => {}
+                        None => state2.broadcast(conn_id, &user2, Message::Binary(data)).await,
                     }
                 }
                 Frame::ClipAbort { id } => {
-                    if let Some(tc) = state2.direct_target(id) {
-                        state2.send_to_conn(tc, Message::Binary(data)).await;
-                        state2.direct_routes.lock().unwrap().remove(&id);
-                    } else {
-                        state2.broadcast(conn_id, &user2, Message::Binary(data)).await;
+                    let rt = state2.direct_routes.lock().unwrap().remove(&id).map(|(t, _)| t);
+                    match rt {
+                        Some(RouteTarget::Conn(tc)) => state2.send_to_conn(tc, Message::Binary(data)).await,
+                        Some(RouteTarget::Drop) => {}
+                        None => state2.broadcast(conn_id, &user2, Message::Binary(data)).await,
+                    }
+                }
+                Frame::ClusterRelaysReq => {
+                    let tx = {
+                        let mut peers = state2.peers.lock().unwrap();
+                        if let Some(p) = peers.get_mut(&conn_id) {
+                            p.v2_ctrl = true;
+                            Some(p.ctrl_tx.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(tx) = tx {
+                        let resp = match state2.cluster_secret {
+                            Some(secret) if !state2.relays.is_empty() => {
+                                let expires_unix = now_unix_secs() + RELAY_TICKET_TTL_SECS;
+                                let ticket = crypto::relay_ticket_sign(&secret, &user2, &device, expires_unix).to_vec();
+                                Frame::ClusterRelays {
+                                    relays: state2.relays.clone(),
+                                    ticket,
+                                    expires_unix,
+                                }
+                            }
+                            _ => Frame::ClusterRelays {
+                                relays: Vec::new(),
+                                ticket: Vec::new(),
+                                expires_unix: 0,
+                            },
+                        };
+                        let _ = tx.try_send(Message::binary(resp.encode()?));
+                    }
+                }
+                Frame::TransferDone { id, stage, .. } => {
+                    let out = Frame::TransferDone { id, peer: device, stage };
+                    let msg = Message::binary(out.encode()?);
+                    if stage == 0 {
+                        // Sender finished pushing to server -> notify target (or circle peers).
+                        match state2.direct_target(id) {
+                            Some(RouteTarget::Conn(tc)) => {
+                                let tx = state2.peers.lock().unwrap().get(&tc)
+                                    .filter(|p| p.v2_ctrl)
+                                    .map(|p| p.ctrl_tx.clone());
+                                if let Some(tx) = tx { let _ = tx.try_send(msg); }
+                            }
+                            Some(RouteTarget::Drop) => {}
+                            None => {
+                                let targets: Vec<mpsc::Sender<Message>> = {
+                                    let peers = state2.peers.lock().unwrap();
+                                    peers.iter()
+                                        .filter(|(c, p)| **c != conn_id && p.username == user2 && p.v2_ctrl)
+                                        .map(|(_, p)| p.ctrl_tx.clone())
+                                        .collect()
+                                };
+                                for tx in targets { let _ = tx.try_send(msg.clone()); }
+                            }
+                        }
+                    } else if stage == 1 {
+                        // Receiver finished downloading from server -> notify original sender.
+                        let sender_conn = state2.item_senders.lock().unwrap().get(&id).map(|(c, _)| *c);
+                        if let Some(sc) = sender_conn {
+                            let tx = state2.peers.lock().unwrap().get(&sc)
+                                .filter(|p| p.v2_ctrl)
+                                .map(|p| p.ctrl_tx.clone());
+                            if let Some(tx) = tx { let _ = tx.try_send(msg); }
+                        }
                     }
                 }
                 Frame::ClipDecision { id, receive } => {
@@ -783,7 +1042,7 @@ async fn handle(conn_id: u64, tcp: TcpStream, acceptor: TlsAcceptor, state: Arc<
                                 .direct_routes
                                 .lock()
                                 .unwrap()
-                                .retain(|_, c| !kicked_conns.contains(c));
+                                .retain(|_, (t, _)| !matches!(t, RouteTarget::Conn(c) if kicked_conns.contains(c)));
                         }
                     }
                     let entries = state2.roster(&user2);
@@ -832,6 +1091,7 @@ async fn forward_to_peer<S>(
     mut ctrl_rx: mpsc::Receiver<Message>,
     mut rx: mpsc::Receiver<Message>,
     mut answers: mpsc::Receiver<([u8; 16], bool)>,
+    is_relay: bool,
 ) -> Result<()>
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -839,7 +1099,7 @@ where
 {
     // Only the first (encrypted metadata) chunk is unconditional.
     // Control frames always preempt bulk data frames to avoid head-of-line blocking.
-    let mut transfers = HashMap::new();
+    let mut transfers: HashMap<[u8; 16], (Option<bool>, Instant)> = HashMap::new();
     let (mut ctrl_open, mut data_open) = (true, true);
     while ctrl_open || data_open {
         let m = tokio::select! {
@@ -862,42 +1122,58 @@ where
                 }
             },
         };
-        if let Message::Binary(bytes) = &m {
-            match Frame::decode(bytes)? {
-                Frame::ClipStart { id, .. } | Frame::DirectStart { id, .. } => {
-                    if transfers.len() >= 64 { bail!("too many transfers"); }
-                    transfers.insert(id, None);
-                }
-                Frame::ClipAbort { id } => { transfers.remove(&id); }
-                Frame::ClipChunk { id, last, .. } => {
-                    let Some(decision) = transfers.get(&id).copied() else { continue };
-                    if last { transfers.remove(&id); }
-                    match decision {
-                        Some(false) => continue,
-                        Some(true) => {}
-                        None if !last => {
-                            sink.send(m).await.map_err(Into::into)?;
-                            let deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
-                            let (reply, receive) = loop {
-                                tokio::select! {
-                                    biased;
-                                    c = ctrl_rx.recv(), if ctrl_open => match c {
-                                        Some(cm) => sink.send(cm).await.map_err(Into::into)?,
-                                        None => { ctrl_open = false; }
-                                    },
-                                    ans = tokio::time::timeout_at(deadline, answers.recv()) => {
-                                        break ans?.ok_or_else(|| anyhow!("peer closed"))?;
-                                    }
-                                }
-                            };
-                            if reply != id { bail!("unexpected transfer decision"); }
-                            transfers.insert(id, Some(receive));
-                            continue;
+        if !is_relay {
+            if let Message::Binary(bytes) = &m {
+                match Frame::decode(bytes)? {
+                    Frame::ClipStart { id, .. } | Frame::DirectStart { id, .. } => {
+                        let now = Instant::now();
+                        if transfers.len() >= 64 {
+                            transfers.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < ROUTE_TTL);
                         }
-                        None => {}
+                        if transfers.len() >= 64 {
+                            if let Some(oldest) = transfers.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k) {
+                                transfers.remove(&oldest);
+                            }
+                        }
+                        transfers.insert(id, (None, now));
                     }
+                    Frame::ClipAbort { id } => { transfers.remove(&id); }
+                    Frame::ClipChunkSeq { id, .. } => {
+                        match transfers.get(&id).map(|(d, _)| *d) {
+                            Some(Some(true)) => {}
+                            _ => continue,
+                        }
+                    }
+                    Frame::ClipChunk { id, last, .. } => {
+                        let Some((decision, _)) = transfers.get(&id).copied() else { continue };
+                        if last { transfers.remove(&id); }
+                        match decision {
+                            Some(false) => continue,
+                            Some(true) => {}
+                            None if !last => {
+                                sink.send(m).await.map_err(Into::into)?;
+                                let deadline = tokio::time::Instant::now() + IDLE_TIMEOUT;
+                                let (reply, receive) = loop {
+                                    tokio::select! {
+                                        biased;
+                                        c = ctrl_rx.recv(), if ctrl_open => match c {
+                                            Some(cm) => sink.send(cm).await.map_err(Into::into)?,
+                                            None => { ctrl_open = false; }
+                                        },
+                                        ans = tokio::time::timeout_at(deadline, answers.recv()) => {
+                                            break ans?.ok_or_else(|| anyhow!("peer closed"))?;
+                                        }
+                                    }
+                                };
+                                if reply != id { bail!("unexpected transfer decision"); }
+                                transfers.insert(id, (Some(receive), Instant::now()));
+                                continue;
+                            }
+                            None => {}
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         sink.send(m).await.map_err(Into::into)?;
@@ -930,7 +1206,7 @@ async fn skip_only_cached_payload() {
         out.push(Frame::decode(&m.into_data()).unwrap());
         std::future::ready(Ok::<_, anyhow::Error>(out))
     });
-    forward_to_peer(sink, ctrl_rx, rx, replies).await.unwrap();
+    forward_to_peer(sink, ctrl_rx, rx, replies, false).await.unwrap();
     assert_eq!(forwarded.len(), 6);
     assert!(matches!(forwarded[2], Frame::ClipStart { id, .. } if id == [2;16]));
     assert!(matches!(forwarded[5], Frame::ClipChunk { last: true, .. }));
@@ -958,7 +1234,7 @@ async fn control_frames_preempt_bulk_data() {
         out.push(Frame::decode(&m.into_data()).unwrap());
         std::future::ready(Ok::<_, anyhow::Error>(out))
     });
-    forward_to_peer(sink, ctrl_rx, rx, replies).await.unwrap();
+    forward_to_peer(sink, ctrl_rx, rx, replies, false).await.unwrap();
     assert!(matches!(forwarded.first(), Some(Frame::Ping)));
     assert_eq!(forwarded.len(), 4);
 }

@@ -150,9 +150,13 @@ mod tests {
         save_store(&dir, &store)?;
         Ok(ServerState {
             dir,
+            role: ServerRole::Core,
+            cluster_secret: None,
+            relays: Vec::new(),
             store: Mutex::new(store),
             peers: Mutex::default(),
             direct_routes: Mutex::default(),
+            item_senders: Mutex::default(),
         })
     }
     fn mac(action: u8) -> String {
@@ -198,6 +202,7 @@ mod tests {
                 username: "alice".into(),
                 device: [1; 16],
                 capable: false,
+                v2_ctrl: false,
                 last_pong_ms: Arc::new(AtomicU64::new(0)),
                 ctrl_tx,
                 tx,
